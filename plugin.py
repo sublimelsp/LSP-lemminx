@@ -1,15 +1,14 @@
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import re
 import sublime
 import time
 import zipfile
-from io import BytesIO
+from functools import partial
+from pathlib import Path
 from typing import Any, ClassVar
-from urllib.request import Request as HttpRequest, urlopen, urlretrieve
 
 from LSP.plugin import (
     ClientConfig,
@@ -17,36 +16,65 @@ from LSP.plugin import (
     OnPreStartContext,
     filename_to_uri,
 )
+from lsp_utils import (
+    InstallDirectory,
+    download_and_extract,
+    download_and_extract_github_asset,
+    fetch_latest_github_release_tag,
+    http_request,
+)
 
 __all__ = ["LemminxPlugin", "plugin_loaded", "plugin_unloaded"]
 
+# Servers that previous releases downloaded directly into the package storage.
+LEGACY_SERVER_FILES = (
+    "lemminx-linux",
+    "lemminx-linux-x86_64",
+    "lemminx-osx-aarch_64",
+    "lemminx-osx-x86_64",
+    "lemminx-win32.exe",
+    "lemminx.jar",
+)
+
 
 class BaseServerHandler:
-    resolved_server_version: ClassVar[str] = ''
+    install_dir_name: ClassVar[str] = ""
+    """
+    The name of the installation directories within the package storage.
+    """
 
     @classmethod
-    def needs_update_or_installation(cls):
-        server_file = cls.server_binary()
-        is_upgrade = os.path.isfile(server_file)
-        if is_upgrade:
-            next_update_check, installed_server_version = cls.load_metadata()
-        else:
-            next_update_check, installed_server_version = 0, ""
+    def install(cls) -> str:
+        """
+        Install the server unless installed already and return the path to it.
+        """
+        version = cls.resolve_server_version()
+        install_dir = InstallDirectory(
+            LemminxPlugin.plugin_storage_path, cls.install_dir_name, version
+        )
+        server_dir = install_dir.install(partial(cls.download, version))
+        return str(server_dir / cls.server_file_name(version))
 
-        cls.resolved_server_version = str(LemminxPlugin.root_settings.get("server_version", "latest"))
-        if cls.resolved_server_version == "latest":
-            if int(time.time()) >= next_update_check:
-                try:
-                    available_version = cls.available_version()
-                    if available_version != installed_server_version:
-                        cls.resolved_server_version = available_version
-                        return True
-                except BaseException:
-                    cls.save_metadata(False, installed_server_version)
-
-            return False
-
-        return cls.resolved_server_version != installed_server_version
+    @classmethod
+    def resolve_server_version(cls) -> str:
+        """
+        Return the server version to use, checking for a new release at most once a week.
+        """
+        requested_version = str(LemminxPlugin.root_settings.get("server_version", "latest"))
+        if requested_version != "latest":
+            return requested_version
+        next_update_check, latest_version = cls.load_metadata()
+        if latest_version and int(time.time()) < next_update_check:
+            return latest_version
+        try:
+            latest_version = cls.available_version()
+        except Exception:
+            if not latest_version:
+                raise
+            cls.save_metadata(False, latest_version)
+            return latest_version
+        cls.save_metadata(True, latest_version)
+        return latest_version
 
     @classmethod
     def available_version(cls) -> str:
@@ -56,17 +84,28 @@ class BaseServerHandler:
         raise NotImplementedError()
 
     @classmethod
-    def server_binary(cls) -> str:
+    def download(cls, version: str, path: Path) -> None:
         """
-        Build and return absolute path to installed language server binary.
+        Download the given server version into the installation directory.
         """
+        raise NotImplementedError()
+
+    @classmethod
+    def server_file_name(cls, version: str) -> str:
+        """
+        Return the name of the language server binary within the installation directory.
+        """
+        raise NotImplementedError()
+
+    @classmethod
+    def configure(cls, configuration: ClientConfig, server_path: str) -> None:
         raise NotImplementedError()
 
     @classmethod
     def metadata_file(cls) -> str:
         """
         Build and return absolute path to meta data file
-        storing language server's version and checksum.
+        storing the latest language server version and when to check for updates.
         """
         raise NotImplementedError()
 
@@ -82,6 +121,7 @@ class BaseServerHandler:
     @classmethod
     def save_metadata(cls, success: bool, version: str) -> None:
         next_run_delay = (7 * 24 * 60 * 60) if success else (6 * 60 * 60)
+        os.makedirs(LemminxPlugin.storage_path(), exist_ok=True)
         with open(cls.metadata_file(), "w") as fobj:
             json.dump(
                 {
@@ -102,42 +142,14 @@ class BinaryServerHandler(BaseServerHandler):
     The version to use is specified by `server_version` setting in LSP-lemminx.sublime-settings.
     If set to `latest` updates are checked once a week.
 
-    Install & Upgrade steps
-    ---
-
-    1. compare `server_version` setting value with version from binary_server.json
-       -> exit if equal
-    2. download lemminx-<platform>.sha256
-    3. compare checksum with value from binary_server.json
-       -> exit if equal
-    4. download lemminx-<platform>.zip
-    5. extract zip to Package Storage/LSP-lemminx
-    6. validate checksum of extracted binary file
+    Every version is installed into its own directory within the package storage.
     """
 
-    # API methods
+    install_dir_name = "binary-server"
 
     @classmethod
-    def install_or_update(cls) -> None:
-        if not cls.resolved_server_version:
-            raise RuntimeError()
-
-        server_binary = cls.server_binary()
-        server_path, server_name = os.path.split(server_binary)
-
-        # downlad and unzip server binary (ignore any other files)
-        with contextlib.closing(urlopen(cls.download_url())) as response:
-            with zipfile.ZipFile(BytesIO(response.read())) as arc:
-                arc.extractall(server_path)
-
-        os.chmod(server_binary, 0o755)
-
-        # write update cookie
-        cls.save_metadata(True, cls.resolved_server_version)
-
-    @classmethod
-    def configure(cls, configuration: ClientConfig) -> None:
-        configuration.command = [cls.server_binary()]
+    def configure(cls, configuration: ClientConfig, server_path: str) -> None:
+        configuration.command = [server_path]
         additional_args = LemminxPlugin.root_settings.get("server_binary_args", [])
         if additional_args:
             configuration.command.extend(additional_args)
@@ -145,27 +157,33 @@ class BinaryServerHandler(BaseServerHandler):
     # server specific methods
 
     @classmethod
-    def available_version(cls):
-        # response url ends with latest available version number
-        request = HttpRequest(url=f"{cls.repo_url()}/releases/latest", method="HEAD")
-        with contextlib.closing(urlopen(request)) as response:
-            return response.url.rstrip("/").rsplit("/", 1)[1]
+    def available_version(cls) -> str:
+        return fetch_latest_github_release_tag(cls.repository())
 
     @classmethod
-    def repo_url(cls) -> str:
-        return "https://github.com/redhat-developer/vscode-xml"
+    def download(cls, version: str, path: Path) -> None:
+        download_and_extract_github_asset(
+            cls.repository(),
+            version,
+            f"{cls.asset_base_name(version)}.zip",
+            path,
+            executables=[cls.server_file_name(version)],
+        )
 
     @classmethod
-    def download_url(cls) -> str:
-        release_assets = {
-            "linux-x64": "lemminx-linux.zip" if version_tuple(cls.resolved_server_version) < version_tuple('0.29.1') else "lemminx-linux-x86_64.zip",
-            "osx-arm64": "lemminx-osx-aarch_64.zip",
-            "osx-x64": "lemminx-osx-x86_64.zip",
-            "windows-x64": "lemminx-win32.zip",
+    def repository(cls) -> str:
+        return "redhat-developer/vscode-xml"
+
+    @classmethod
+    def asset_base_name(cls, version: str) -> str:
+        names = {
+            "linux-x64": "lemminx-linux" if version_tuple(version) < version_tuple('0.29.1') else "lemminx-linux-x86_64",
+            "osx-arm64": "lemminx-osx-aarch_64",
+            "osx-x64": "lemminx-osx-x86_64",
+            "windows-x64": "lemminx-win32",
         }
         try:
-            asset = release_assets[f"{sublime.platform()}-{sublime.arch()}"]
-            return f"{cls.repo_url()}/releases/download/{cls.resolved_server_version}/{asset}"
+            return names[f"{sublime.platform()}-{sublime.arch()}"]
         except KeyError:
             raise RuntimeError("Binary server not supported on this platform!")
 
@@ -174,18 +192,9 @@ class BinaryServerHandler(BaseServerHandler):
         return os.path.join(LemminxPlugin.storage_path(), "binary_server.json")
 
     @classmethod
-    def server_binary(cls) -> str:
-        names = {
-            "linux-x64": "lemminx-linux" if version_tuple(cls.resolved_server_version) < version_tuple('0.29.1') else "lemminx-linux-x86_64",
-            "osx-arm64": "lemminx-osx-aarch_64",
-            "osx-x64": "lemminx-osx-x86_64",
-            "windows-x64": "lemminx-win32.exe",
-        }
-        try:
-            name = names[f"{sublime.platform()}-{sublime.arch()}"]
-            return os.path.join(LemminxPlugin.storage_path(), name)
-        except KeyError:
-            raise RuntimeError("Binary server not supported on this platform!")
+    def server_file_name(cls, version: str) -> str:
+        name = cls.asset_base_name(version)
+        return f"{name}.exe" if sublime.platform() == "windows" else name
 
     @classmethod
     def is_supported(cls):
@@ -207,49 +216,33 @@ def version_tuple(value: str) -> tuple[int, int, int]:
 
 class JavaServerHandler(BaseServerHandler):
     """
-    This class describes a binary server handler.
+    This class describes a Java server handler.
 
-    It installs or upgrades compiled GraalVM LemMinX language server from
+    It installs or upgrades the LemMinX language server uber jar from
     https://repo.eclipse.org/content/repositories/lemminx-releases/org/eclipse/lemminx/org.eclipse.lemminx
 
     The version to use is specified by `server_version` setting in LSP-lemminx.sublime-settings.
-    If set to `latest` updates are checked once a week.
+    If set to `latest` updates are checked once a week, by reading the latest version from the
+    <release> node of maven-metadata.xml.
 
-    Install & Upgrade steps
-    ---
-
-    1. compare `server_version` setting value with version from java_server.json
-       -> exit if equal
-    2. if `server_version` is "latest"...
-       a) download maven-metadata.xml
-       b) read latest version from <release> node
-    3. download org.eclipse.lemminx-<semver>-uber.jar
+    Every version is installed into its own directory within the package storage.
     """
 
-    # API methods
+    install_dir_name = "java-server"
 
     @classmethod
-    def install_or_update(cls) -> None:
-        if not cls.resolved_server_version:
-            raise RuntimeError()
-
-        urlretrieve(cls.download_url(), cls.server_binary())
-        # write update cookie
-        cls.save_metadata(True, cls.resolved_server_version)
-
-    @classmethod
-    def configure(cls, configuration: ClientConfig) -> None:
+    def configure(cls, configuration: ClientConfig, server_path: str) -> None:
         configuration.command = [
             "java",
             *(LemminxPlugin.root_settings.get("java_vmargs") or []),
-            "-jar", cls.server_binary()
+            "-jar", server_path
         ]
 
     # server specific methods
 
     @classmethod
-    def available_version(cls):
-        with contextlib.closing(urlopen(f"{cls.repo_url()}/maven-metadata.xml")) as response:
+    def available_version(cls) -> str:
+        with http_request(f"{cls.repo_url()}/maven-metadata.xml") as response:
             content = response.read().decode("utf-8")
 
         match = re.search(
@@ -262,20 +255,21 @@ class JavaServerHandler(BaseServerHandler):
         return match.group(1)
 
     @classmethod
-    def repo_url(cls) -> str:
-        return "https://repo.eclipse.org/content/repositories/lemminx-releases/org/eclipse/lemminx/org.eclipse.lemminx"
+    def download(cls, version: str, path: Path) -> None:
+        url = f"{cls.repo_url()}/{version}/org.eclipse.lemminx-{version}-uber.jar"
+        download_and_extract(url, path, filename=cls.server_file_name(version))
 
     @classmethod
-    def download_url(cls) -> str:
-        return f"{cls.repo_url()}/{cls.resolved_server_version}/org.eclipse.lemminx-{cls.resolved_server_version}-uber.jar"
+    def repo_url(cls) -> str:
+        return "https://repo.eclipse.org/content/repositories/lemminx-releases/org/eclipse/lemminx/org.eclipse.lemminx"
 
     @classmethod
     def metadata_file(cls) -> str:
         return os.path.join(LemminxPlugin.storage_path(), "java_server.json")
 
     @classmethod
-    def server_binary(cls) -> str:
-        return os.path.join(LemminxPlugin.storage_path(), "lemminx.jar")
+    def server_file_name(cls, version: str) -> str:
+        return "lemminx.jar"
 
 
 class LemminxPlugin(LspPlugin):
@@ -325,8 +319,8 @@ class LemminxPlugin(LspPlugin):
     def on_pre_start_async(cls, context: OnPreStartContext) -> None:
         configuration = context.configuration
         cls.root_settings = configuration.root_settings
-        if cls.needs_update_or_installation():
-            cls.install_or_update()
+        server_path = cls.server().install()
+        cls.remove_legacy_installation()
         context.variables.update(cls.additional_variables())
         # add hard-coded and dynamic settings (not advertised via schema)
         configuration.settings.set(
@@ -345,16 +339,16 @@ class LemminxPlugin(LspPlugin):
             "shouldLanguageServerExitOnShutdown": True,
         })
         # forward request to server provider
-        cls.server().configure(configuration)
+        cls.server().configure(configuration, server_path)
 
     @classmethod
-    def needs_update_or_installation(cls) -> bool:
-        return cls.server().needs_update_or_installation()
-
-    @classmethod
-    def install_or_update(cls) -> None:
-        os.makedirs(cls.storage_path(), exist_ok=True)
-        return cls.server().install_or_update()
+    def remove_legacy_installation(cls) -> None:
+        """Remove the servers that previous releases downloaded directly into the package storage."""
+        for name in LEGACY_SERVER_FILES:
+            try:
+                (cls.plugin_storage_path / name).unlink()
+            except OSError:
+                pass  # Already removed, or still in use (on Windows) and retried on the next start.
 
     # LemMinX specific methods
 
